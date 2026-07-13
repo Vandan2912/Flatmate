@@ -1,0 +1,111 @@
+rules_version = '2';
+
+// FlatSync Firestore security rules.
+//
+// Core privacy guarantees enforced HERE (not just in the UI):
+//   * personalLogs are readable/writable ONLY by their owner. No household
+//     member can query or read another member's weight logs.
+//   * Household-scoped data (expenses, settlements, checklist, groceries,
+//     utilities) is readable/writable only by members of that household.
+//   * A user can only read/update their own user profile (plus read profiles
+//     of members who share their household, so the app can show names/avatars).
+//
+// Deploy with:  firebase deploy --only firestore:rules
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // --- helpers ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+    function uid() {
+      return request.auth.uid;
+    }
+    function myHouseholdId() {
+      // the requesting user's household, read from their own user doc
+      return get(/databases/$(database)/documents/users/$(uid())).data.householdId;
+    }
+    function isMemberOf(householdId) {
+      return isSignedIn() &&
+        householdId != null &&
+        uid() in get(/databases/$(database)/documents/households/$(householdId)).data.memberIds;
+    }
+    // For a doc scoped by a householdId field, is the requester a member?
+    function inMyHousehold(data) {
+      return isSignedIn() && data.householdId != null && isMemberOf(data.householdId);
+    }
+
+    // --- users ---
+    match /users/{userId} {
+      // You can always read/write your own profile.
+      // You can also READ another user's profile if you share a household with
+      // them (needed to render member names/avatars) — but never write it.
+      allow read: if isSignedIn() && (
+        userId == uid() ||
+        (resource.data.householdId != null && isMemberOf(resource.data.householdId))
+      );
+      allow create: if isSignedIn() && userId == uid();
+      allow update, delete: if isSignedIn() && userId == uid();
+    }
+
+    // --- households ---
+    match /households/{householdId} {
+      // Any signed-in user may READ a household (needed to look up an invite
+      // code when joining). Members may update (e.g. add themselves, edit
+      // recurring templates). Only the owner may delete.
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() && request.resource.data.memberIds.hasAny([uid()]);
+      allow update: if isSignedIn() && (
+        isMemberOf(householdId) ||
+        // allow a joining user to add themselves to memberIds
+        (request.resource.data.memberIds.hasAll(resource.data.memberIds) &&
+         request.resource.data.memberIds.hasAny([uid()]))
+      );
+      allow delete: if isSignedIn() && resource.data.ownerId == uid();
+    }
+
+    // --- household-scoped collections ---
+    match /expenses/{id} {
+      allow read: if inMyHousehold(resource.data);
+      allow create: if inMyHousehold(request.resource.data);
+      allow update, delete: if inMyHousehold(resource.data);
+    }
+
+    match /settlements/{id} {
+      allow read: if inMyHousehold(resource.data);
+      allow create: if inMyHousehold(request.resource.data);
+      allow update, delete: if inMyHousehold(resource.data);
+    }
+
+    match /checklistItems/{id} {
+      allow read: if inMyHousehold(resource.data);
+      allow create: if inMyHousehold(request.resource.data);
+      allow update, delete: if inMyHousehold(resource.data);
+    }
+
+    match /groceryItems/{id} {
+      allow read: if inMyHousehold(resource.data);
+      allow create: if inMyHousehold(request.resource.data);
+      allow update, delete: if inMyHousehold(resource.data);
+    }
+
+    match /utilityReadings/{id} {
+      allow read: if inMyHousehold(resource.data);
+      allow create: if inMyHousehold(request.resource.data);
+      allow update, delete: if inMyHousehold(resource.data);
+    }
+
+    // --- personalLogs: PRIVATE to the owner only ---
+    // No sharing, no household read. Only the owner can touch these documents.
+    match /personalLogs/{id} {
+      allow read, delete: if isSignedIn() && resource.data.userId == uid();
+      allow create: if isSignedIn() && request.resource.data.userId == uid();
+      allow update: if isSignedIn() &&
+        resource.data.userId == uid() &&
+        request.resource.data.userId == uid();
+    }
+
+    // Everything else is denied by default.
+  }
+}
